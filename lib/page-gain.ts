@@ -12,11 +12,27 @@ interface PageEngine {
   patched: boolean;
   bound: boolean;
   gestureBound: boolean;
+  primed: boolean;
+  native: NativeConnect | null;
   onMedia: ((event: Event) => void) | null;
 }
 
+type HookResult = 'hooked' | 'attenuated' | 'missed' | 'idle' | 'pending';
+
+interface PageHost extends Window {
+  __vg?: PageEngine;
+  __vgApply?: (gain: number) => Promise<boolean> | boolean;
+}
+
+type NativeConnect = (
+  this: AudioNode,
+  destination: AudioNode | AudioParam,
+  output?: number,
+  input?: number,
+) => AudioNode;
+
 function engine(): PageEngine {
-  const host = window as Window & { __vg?: PageEngine };
+  const host = window as PageHost;
   if (!host.__vg) {
     host.__vg = {
       gain: 1,
@@ -32,6 +48,8 @@ function engine(): PageEngine {
       patched: false,
       bound: false,
       gestureBound: false,
+      primed: false,
+      native: null,
       onMedia: null,
     };
   }
@@ -43,6 +61,14 @@ function audioCtor(): typeof AudioContext | undefined {
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
   );
+}
+
+function connectNative(state: PageEngine, node: AudioNode, destination: AudioNode): void {
+  if (state.native) {
+    state.native.call(node, destination);
+    return;
+  }
+  node.connect(destination);
 }
 
 function writeGain(node: GainNode, value: number): void {
@@ -96,7 +122,7 @@ async function mediaGraph(state: PageEngine): Promise<GainNode | null> {
     const ctx = new Ctor();
     const node = ctx.createGain();
     node.gain.value = state.gain;
-    node.connect(ctx.destination);
+    connectNative(state, node, ctx.destination);
     state.ctx = ctx;
     state.node = node;
     state.nodes.push(node);
@@ -136,7 +162,7 @@ function watchGesture(state: PageEngine): void {
   document.addEventListener('click', onGesture, true);
 }
 
-async function hook(state: PageEngine, el: HTMLMediaElement): Promise<'hooked' | 'attenuated' | 'missed' | 'idle'> {
+async function hook(state: PageEngine, el: HTMLMediaElement): Promise<HookResult> {
   if (state.hooked.has(el)) return 'hooked';
   if (state.gain === 1) {
     if (state.originals.has(el)) {
@@ -155,7 +181,7 @@ async function hook(state: PageEngine, el: HTMLMediaElement): Promise<'hooked' |
   if (!node || !state.ctx) {
     watchGesture(state);
     if (attenuate(state, el)) return 'attenuated';
-    return isPlaying(el) ? 'missed' : 'idle';
+    return isPlaying(el) ? 'pending' : 'idle';
   }
   try {
     const source = state.ctx.createMediaElementSource(el);
@@ -192,7 +218,7 @@ function watch(state: PageEngine, root: Node): void {
   }
 }
 
-function scan(state: PageEngine, root: ParentNode, pending: Promise<'hooked' | 'attenuated' | 'missed' | 'idle'>[]): void {
+function scan(state: PageEngine, root: ParentNode, pending: Promise<HookResult>[]): void {
   root.querySelectorAll('audio, video').forEach((node) => {
     pending.push(hook(state, node as HTMLMediaElement));
   });
@@ -223,12 +249,8 @@ function bind(state: PageEngine): void {
 function patchDestination(state: PageEngine): void {
   if (state.patched || typeof AudioNode === 'undefined') return;
   state.patched = true;
-  const native = AudioNode.prototype.connect as (
-    this: AudioNode,
-    destination: AudioNode | AudioParam,
-    output?: number,
-    input?: number,
-  ) => AudioNode;
+  const native = AudioNode.prototype.connect as NativeConnect;
+  state.native = native;
   const gains = new WeakMap<BaseAudioContext, GainNode>();
 
   const gainFor = (ctx: BaseAudioContext): GainNode => {
@@ -251,12 +273,58 @@ function patchDestination(state: PageEngine): void {
     output?: number,
     input?: number,
   ): AudioNode {
-    if (state.armed && destination instanceof AudioNode && destination === this.context.destination) {
+    const rerouting = state.armed || import.meta.env.FIREFOX;
+    if (rerouting && destination instanceof AudioNode && destination === this.context.destination) {
       const gain = gainFor(this.context);
       if (this !== gain) return native.call(this, gain, output, input);
     }
     return native.call(this, destination, output, input);
   };
+}
+
+/**
+ * Firefox cannot resume an AudioContext without a user gesture. Prime one on the first
+ * pointer/key event so the already-created graph starts running, then re-apply the gain.
+ */
+function installPrimer(state: PageEngine): void {
+  if (state.primed) return;
+  state.primed = true;
+
+  const onGesture = (): void => {
+    if (!state.ctx) {
+      const Ctor = audioCtor();
+      if (Ctor) {
+        const ctx = new Ctor();
+        const node = ctx.createGain();
+        node.gain.value = state.gain;
+        connectNative(state, node, ctx.destination);
+        state.ctx = ctx;
+        state.node = node;
+        state.nodes.push(node);
+      }
+    }
+    const ctx = state.ctx;
+    if (!ctx) return;
+    const resumed = ctx.state === 'running' ? Promise.resolve() : ctx.resume().catch(() => undefined);
+    void resumed.then(() => {
+      if (state.gain !== 1) void applyPageGain(state.gain);
+    });
+  };
+
+  document.addEventListener('pointerdown', onGesture, true);
+  document.addEventListener('keydown', onGesture, true);
+}
+
+/**
+ * Installs the page-side engine. Safe to call more than once: the singleton state and all
+ * bindings are guarded, so repeat calls only re-assert the exported apply hook.
+ */
+export function installPageEngine(): void {
+  const state = engine();
+  patchDestination(state);
+  bind(state);
+  (window as PageHost).__vgApply = applyPageGain;
+  if (import.meta.env.FIREFOX) installPrimer(state);
 }
 
 /**
@@ -266,7 +334,7 @@ function patchDestination(state: PageEngine): void {
  */
 export async function applyPageGain(gain: number): Promise<boolean> {
   const next = Number.isFinite(gain) ? gain : 1;
-  const host = window as Window & { __vg?: PageEngine };
+  const host = window as PageHost;
   if (!host.__vg && next === 1) return true;
 
   const state = engine();
@@ -276,12 +344,17 @@ export async function applyPageGain(gain: number): Promise<boolean> {
   patchDestination(state);
   bind(state);
 
-  const pending: Promise<'hooked' | 'attenuated' | 'missed' | 'idle'>[] = [];
+  const pending: Promise<HookResult>[] = [];
   const root = document.documentElement;
   if (root) scan(state, root, pending);
   const results = await Promise.all(pending);
 
-  if (state.gain === 1 || results.some((result) => result === 'hooked' || result === 'attenuated')) return true;
+  if (
+    state.gain === 1 ||
+    results.some((result) => result === 'hooked' || result === 'attenuated' || result === 'pending')
+  ) {
+    return true;
+  }
   const playingMissed = results.some((result) => result === 'missed');
   return !playingMissed;
 }

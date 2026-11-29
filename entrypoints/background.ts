@@ -1,4 +1,5 @@
 import { defineBackground } from 'wxt/utils/define-background';
+import type { ScriptPublicPath } from 'wxt/utils/inject-script';
 import { browser } from 'wxt/browser';
 import {
   AUDIO_PORT,
@@ -62,7 +63,8 @@ const chromeAPI = (globalThis as unknown as { chrome?: ChromeAPI }).chrome;
 const STORAGE_KEY = 'tabVolumes';
 const TAB_HOSTS_KEY = 'tabHosts';
 const AUTO_APPLIED_KEY = 'autoAppliedTabs';
-const ENGINE_FILE = '/audio-engine.js';
+const ENGINE_FILE = 'audio-engine.js';
+const CONTENT_SCRIPT_FILE = 'content-scripts/content.js';
 const volumes = new Map<number, number>();
 const tabHosts = new Map<number, string>();
 const autoApplied = new Set<number>();
@@ -430,7 +432,23 @@ function clearEngineReady(tabId: number): void {
   }
 }
 
-function scriptTarget(tabId: number, frameId?: number): { tabId: number; allFrames?: boolean; frameIds?: number[] } {
+function injectionErrored(results: readonly unknown[]): boolean {
+  return results.some((item) => Boolean((item as { error?: unknown } | null)?.error));
+}
+
+/**
+ * `scripting.executeScript` takes paths relative to the extension root, without a leading
+ * slash. WXT's generated path type only models the leading-slash form used by `getURL`, so
+ * the relative paths are asserted here.
+ */
+function injectionFiles(...paths: string[]): ScriptPublicPath[] {
+  return paths as unknown as ScriptPublicPath[];
+}
+
+function scriptTarget(
+  tabId: number,
+  frameId?: number,
+): { tabId: number; allFrames: true } | { tabId: number; frameIds: number[] } {
   return frameId != null ? { tabId, frameIds: [frameId] } : { tabId, allFrames: true };
 }
 
@@ -444,11 +462,15 @@ async function runEngine(
   const key = engineKey(tabId, world, frameId);
   const target = scriptTarget(tabId, frameId);
   if (!engineReady.has(key)) {
-    await browser.scripting.executeScript({
+    const injected = await browser.scripting.executeScript({
       target,
       world,
-      files: [ENGINE_FILE],
+      files: injectionFiles(ENGINE_FILE),
     });
+    if (injectionErrored(injected)) {
+      engineReady.delete(key);
+      throw new Error('Audio engine did not load');
+    }
     engineReady.add(key);
   }
   const results = await browser.scripting.executeScript({
@@ -457,6 +479,10 @@ async function runEngine(
     func: callPageGain,
     args: [gain],
   });
+  if (injectionErrored(results)) {
+    engineReady.delete(key);
+    throw new Error('Audio engine did not load');
+  }
   if (results.length > 0 && results.every((item) => item.result === 'missing')) {
     engineReady.delete(key);
     throw new Error('Audio engine did not load');
@@ -469,7 +495,7 @@ async function injectContentScript(tabId: number, frameId?: number): Promise<boo
     if (!browser.scripting?.executeScript) return false;
     await browser.scripting.executeScript({
       target: scriptTarget(tabId, frameId),
-      files: ['/content-scripts/content.js'],
+      files: injectionFiles(CONTENT_SCRIPT_FILE),
     });
     return true;
   } catch {
@@ -508,19 +534,36 @@ async function releasePageGain(tabId: number): Promise<void> {
 async function applyContentGain(tabId: number, volume: number, frameId?: number): Promise<void> {
   const gain = volumeToGain(volume);
   let controlled = false;
+
+  if (canCapture()) {
+    try {
+      controlled = await runEngine(tabId, gain, 'MAIN', frameId);
+    } catch {
+      engineReady.delete(engineKey(tabId, 'MAIN', frameId));
+      try {
+        controlled = await runEngine(tabId, gain, 'ISOLATED', frameId);
+      } catch {
+        engineReady.delete(engineKey(tabId, 'ISOLATED', frameId));
+        controlled = await messageContent(tabId, gain, frameId);
+      }
+    }
+    if (!controlled && gain !== 1) throw new Error('Cannot control volume on this page');
+    if (controlled) contentArmed.add(tabId);
+    return;
+  }
+
+  // Firefox: main-world scripts can reach page audio, isolated ones cannot. Never treat
+  // a fallback injection as success.
   try {
     controlled = await runEngine(tabId, gain, 'MAIN', frameId);
   } catch {
     engineReady.delete(engineKey(tabId, 'MAIN', frameId));
-    try {
-      controlled = await runEngine(tabId, gain, 'ISOLATED', frameId);
-    } catch {
-      engineReady.delete(engineKey(tabId, 'ISOLATED', frameId));
-      controlled = await messageContent(tabId, gain, frameId);
-    }
   }
-  if (!controlled && gain !== 1) throw new Error('Cannot control volume on this page');
+  if (!controlled && gain < 1) {
+    controlled = await messageContent(tabId, gain, frameId);
+  }
   if (controlled) contentArmed.add(tabId);
+  if (!controlled && gain !== 1) throw new Error('Cannot control volume on this page');
 }
 
 async function applyVolume(
@@ -796,7 +839,7 @@ export default defineBackground(() => {
         })
         .then((state) => sendResponse(state))
         .catch(async (error: unknown) => {
-          const failed = await getPopupState().catch(() => ({
+          const failed: PopupState = await getPopupState().catch(() => ({
             current: null,
             tabs: [],
             savedSites: toSavedSiteList(siteVolumes),
