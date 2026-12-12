@@ -37,6 +37,12 @@ export interface PopupState {
   error?: string;
 }
 
+/** Answer to `pageReady`: the tab volume the content script should publish to page audio. */
+export interface PageGainState {
+  volume: number;
+  gain: number;
+}
+
 export type ExtensionMessage =
   | { type: typeof MESSAGE.getState }
   | { type: typeof MESSAGE.setVolume; tabId: number; volume: number }
@@ -44,7 +50,7 @@ export type ExtensionMessage =
   | { type: typeof MESSAGE.applyGain; gain: number }
   | { type: typeof MESSAGE.saveSiteVolume; host: string; volume: number; tabId?: number }
   | { type: typeof MESSAGE.removeSiteVolume; host: string; tabId?: number }
-  | { type: typeof MESSAGE.pageReady };
+  | { type: typeof MESSAGE.pageReady; reason?: 'load' | 'media'; url?: string };
 
 export type AudioOp = 'ping' | 'start' | 'gain' | 'stop';
 

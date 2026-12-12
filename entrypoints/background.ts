@@ -9,6 +9,7 @@ import {
   type AudioEvent,
   type AudioReply,
   type ExtensionMessage,
+  type PageGainState,
   type PopupState,
   type TabVolumeInfo,
 } from '@/lib/messages';
@@ -302,7 +303,15 @@ function bindAudioPort(port: Browser.runtime.Port): void {
     if (!raw || typeof raw !== 'object') return;
     const event = raw as Partial<AudioEvent & AudioReply>;
     if (event.event === 'ended' && typeof event.tabId === 'number') {
-      capturing.delete(event.tabId);
+      const tabId = event.tabId;
+      capturing.delete(tabId);
+      // Chrome ends the capture track on navigation, and a fresh stream id needs a popup
+      // gesture, so restore what we can through page gain (never start a capture here).
+      void ready.then(() => {
+        const volume = getVolume(tabId);
+        if (volume === DEFAULT_VOLUME) return;
+        void enqueueVolume(tabId, volume, { allowCapture: false }).catch(() => undefined);
+      });
       return;
     }
     if (typeof event.id !== 'number' || typeof event.ok !== 'boolean') return;
@@ -578,12 +587,12 @@ async function applyVolume(
 
   if (next === DEFAULT_VOLUME) {
     await stopCapture(tabId);
-    if (contentArmed.has(tabId)) {
-      try {
-        await applyContentGain(tabId, next);
-      } catch {
-        contentArmed.delete(tabId);
-      }
+    // Page gain may have been applied through the content-script signal without the
+    // background's own injection succeeding, so always release it on reset.
+    try {
+      await applyContentGain(tabId, next);
+    } catch {
+      contentArmed.delete(tabId);
     }
     return;
   }
@@ -889,21 +898,40 @@ export default defineBackground(() => {
 
     if (raw.type === MESSAGE.pageReady) {
       const tabId = sender.tab?.id;
-      if (tabId == null) return;
-      const frameId = sender.frameId ?? 0;
-      if (frameId === 0) {
-        clearEngineReady(tabId);
-        contentArmed.delete(tabId);
-        void syncTabForUrl(tabId, sender.tab?.url ?? sender.url, true);
-      } else {
-        void ready.then(async () => {
-          const vol = getVolume(tabId);
-          if (vol !== DEFAULT_VOLUME && !capturing.has(tabId)) {
-            await applyContentGain(tabId, vol, frameId).catch(() => undefined);
-          }
-        });
+      if (tabId == null) {
+        sendResponse(undefined);
+        return true;
       }
-      return;
+      const frameId = sender.frameId ?? 0;
+      const reason = raw.reason ?? 'load';
+      // `sender.tab.url` can still be the previous page at document_start, so trust the
+      // frame's own URL first.
+      const url = raw.url || sender.url || sender.tab?.url;
+      void (async () => {
+        try {
+          await ready;
+          if (reason === 'load' && frameId === 0) {
+            // New top-frame document: engine state from the previous document is stale.
+            clearEngineReady(tabId);
+            contentArmed.delete(tabId);
+            await syncTabForUrl(tabId, url, true);
+          } else {
+            // Subframe load or a media event: leave the top frame's engine alone.
+            const volume = getVolume(tabId);
+            if (volume !== DEFAULT_VOLUME && !capturing.has(tabId)) {
+              await applyContentGain(tabId, volume, frameId).catch(() => undefined);
+            }
+          }
+          const volume = getVolume(tabId);
+          // While tab capture is running it already applies the gain to the routed audio,
+          // so the page must stay at unity or the boost would be applied twice.
+          const gain = capturing.has(tabId) ? 1 : volumeToGain(volume);
+          sendResponse({ volume, gain } satisfies PageGainState);
+        } catch {
+          sendResponse(undefined);
+        }
+      })();
+      return true;
     }
 
     if (raw.type === MESSAGE.focusTab) {
@@ -949,7 +977,17 @@ export default defineBackground(() => {
         }
         const volume = getVolume(tabId);
         await updateBadge(tabId, volume);
-        if (volume !== DEFAULT_VOLUME && !capturing.has(tabId) && !contentArmed.has(tabId)) {
+        // Re-apply even when contentArmed is set: an early apply may have landed before
+        // the media element existed, so a previous "success" is not proof of control.
+        if (volume !== DEFAULT_VOLUME && !capturing.has(tabId)) {
+          await enqueueVolume(tabId, volume, { allowCapture: false }).catch(() => undefined);
+        }
+      });
+    }
+    if (changeInfo.audible === true) {
+      void ready.then(async () => {
+        const volume = getVolume(tabId);
+        if (volume !== DEFAULT_VOLUME && !capturing.has(tabId)) {
           await enqueueVolume(tabId, volume, { allowCapture: false }).catch(() => undefined);
         }
       });
